@@ -1,0 +1,208 @@
+// Um único arquivo cuida de tudo: jogos (fixtures), estatísticas/tendências (trends)
+// e a leitura em texto via IA (insight). A ação é escolhida pelo parâmetro ?action=
+
+const MARKETS = {
+  shots_total: { label: 'Total de chutes', lines: [20.5, 21.5, 22.5, 23.5, 24.5, 25.5], typeIds: [42] },
+  shots_on_target: { label: 'Chutes no gol', lines: [7.5, 8.5, 9.5, 10.5, 11.5], typeIds: [86] },
+  corners: { label: 'Escanteios', lines: [7.5, 8.5, 9.5, 10.5, 11.5, 12.5], typeIds: [34] },
+  cards: { label: 'Cartões (amarelos + vermelhos)', lines: [2.5, 3.5, 4.5, 5.5, 6.5], typeIds: [84, 83] },
+  fouls: { label: 'Faltas', lines: [18.5, 20.5, 22.5, 24.5, 26.5], typeIds: [56] },
+  goals: { label: 'Gols', lines: [1.5, 2.5, 3.5], typeIds: [52] },
+};
+
+const MAX_PAGES = 6;
+
+async function sportmonksGet(path, params = {}) {
+  const token = process.env.SPORTMONKS_API_TOKEN;
+  if (!token) throw new Error('SPORTMONKS_API_TOKEN não configurado nas variáveis de ambiente da Netlify.');
+  const url = new URL('https://api.sportmonks.com/v3/football' + path);
+  url.searchParams.set('api_token', token);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null) url.searchParams.set(k, v);
+  }
+  const res = await fetch(url.toString());
+  if (res.status === 429) throw new Error('RATE_LIMIT: limite de chamadas da Sportmonks atingido, tente de novo em alguns minutos.');
+  if (!res.ok) throw new Error(`Sportmonks HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+  return res.json();
+}
+
+function fmtDate(d) { return d.toISOString().slice(0, 10); }
+
+function mapFixture(fx) {
+  const participants = fx.participants || [];
+  const home = participants.find((p) => p.meta && p.meta.location === 'home') || participants[0];
+  const away = participants.find((p) => p.meta && p.meta.location === 'away') || participants[1];
+  const scoreFor = (id) => {
+    if (!fx.scores || !id) return null;
+    const s = fx.scores.find((sc) => sc.participant_id === id && sc.description === 'CURRENT');
+    return s ? s.score.goals : null;
+  };
+  return {
+    id: fx.id,
+    league: fx.league ? fx.league.name : null,
+    startingAt: fx.starting_at,
+    stateId: fx.state_id,
+    home: home ? home.name : '?',
+    away: away ? away.name : '?',
+    homeGoals: scoreFor(home && home.id),
+    awayGoals: scoreFor(away && away.id),
+  };
+}
+
+async function handleFixtures(qs) {
+  const scope = qs.scope === 'live' ? 'live' : 'today';
+  if (scope === 'live') {
+    const json = await sportmonksGet('/livescores/inplay', { include: 'participants;league;scores' });
+    return { fixtures: (json.data || []).map(mapFixture) };
+  }
+  const date = qs.date || fmtDate(new Date());
+  const json = await sportmonksGet(`/fixtures/date/${date}`, { include: 'participants;league;scores' });
+  return { fixtures: (json.data || []).map(mapFixture) };
+}
+
+function sumStat(statistics, participantId, typeIds) {
+  return statistics
+    .filter((s) => s.participant_id === participantId && typeIds.includes(s.type_id))
+    .reduce((acc, s) => acc + (s.data && typeof s.data.value === 'number' ? s.data.value : 0), 0);
+}
+
+async function fetchFinishedFixtures({ start, end, teamId }) {
+  const path = teamId ? `/fixtures/between/${start}/${end}/${teamId}` : `/fixtures/between/${start}/${end}`;
+  let page = 1;
+  let all = [];
+  while (page <= MAX_PAGES) {
+    const json = await sportmonksGet(path, { include: 'statistics;participants;league', page });
+    all = all.concat(json.data || []);
+    if (!json.pagination || !json.pagination.has_more) break;
+    page += 1;
+  }
+  return all.filter((f) => f.state_id === 5 && Array.isArray(f.statistics) && f.statistics.length > 0);
+}
+
+function analyzeFixtures(fixtures) {
+  const results = {};
+  for (const key of Object.keys(MARKETS)) results[key] = { values: [] };
+  for (const fx of fixtures) {
+    const participants = fx.participants || [];
+    if (participants.length < 2) continue;
+    const [a, b] = participants;
+    for (const [key, def] of Object.entries(MARKETS)) {
+      const total = sumStat(fx.statistics, a.id, def.typeIds) + sumStat(fx.statistics, b.id, def.typeIds);
+      results[key].values.push(total);
+    }
+  }
+  return results;
+}
+
+function buildIncidenceTable(results) {
+  const rows = [];
+  for (const [key, def] of Object.entries(MARKETS)) {
+    const values = results[key].values;
+    const n = values.length;
+    if (n === 0) continue;
+    const avg = values.reduce((a, b) => a + b, 0) / n;
+    for (const line of def.lines) {
+      const overCount = values.filter((v) => v > line).length;
+      const overPct = (overCount / n) * 100;
+      const underPct = 100 - overPct;
+      rows.push({
+        marketLabel: def.label,
+        line,
+        samples: n,
+        avg: Math.round(avg * 100) / 100,
+        strongerSide: overPct >= underPct ? 'over' : 'under',
+        strongerPct: Math.round(Math.max(overPct, underPct) * 10) / 10,
+      });
+    }
+  }
+  rows.sort((a, b) => b.strongerPct - a.strongerPct);
+  return rows;
+}
+
+async function handleTrends(qs) {
+  const days = Math.min(parseInt(qs.days || '21', 10), 60);
+  const teamName = (qs.team || '').trim();
+
+  const end = new Date();
+  const start = new Date();
+  start.setDate(start.getDate() - days);
+  const startStr = fmtDate(start);
+  const endStr = fmtDate(end);
+
+  let teamId = null;
+  let teamLabel = null;
+  if (teamName) {
+    const teamSearch = await sportmonksGet(`/teams/search/${encodeURIComponent(teamName)}`);
+    const found = (teamSearch.data || [])[0];
+    if (!found) throw new Error(`Time "${teamName}" não encontrado.`);
+    teamId = found.id;
+    teamLabel = found.name;
+  }
+
+  const fixtures = await fetchFinishedFixtures({ start: startStr, end: endStr, teamId });
+  const results = analyzeFixtures(fixtures);
+  const table = buildIncidenceTable(results);
+
+  return {
+    period: { start: startStr, end: endStr, days },
+    team: teamLabel,
+    fixturesAnalyzed: fixtures.length,
+    markets: table,
+  };
+}
+
+const SYSTEM_PROMPT = `Você é um analista estatístico de futebol. Você recebe uma tabela de
+incidência histórica (frequência real, calculada a partir de jogos passados) de mercados como
+total de chutes, escanteios, cartões e gols, batendo ou não linhas de over/under.
+
+Regras obrigatórias:
+- Você NUNCA afirma que um resultado vai "bater com certeza", nem usa palavras como "garantido",
+  "certeza", "fechado". Use sempre linguagem de probabilidade.
+- Cite os números reais fornecidos, não invente números.
+- Inclua, no fim, uma frase curta lembrando que é estatística histórica, não garantia futura.
+- Máximo 180 palavras, em português do Brasil.
+- Não recomende valores de aposta.`;
+
+async function handleInsight(body) {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) throw new Error('GROQ_API_KEY não configurada nas variáveis de ambiente da Netlify.');
+  const { summary } = JSON.parse(body || '{}');
+  if (!summary) throw new Error('Envie "summary" no corpo da requisição.');
+
+  const userMsg = `Dados estatísticos calculados (JSON real, não invente nada fora disso):\n${JSON.stringify(summary).slice(0, 6000)}\n\nEscreva a análise seguindo as regras do sistema.`;
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      max_tokens: 500,
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: userMsg },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`Erro na API da Groq: ${await res.text()}`);
+  const data = await res.json();
+  const text = data.choices && data.choices[0] ? data.choices[0].message.content : '';
+  return { insight: text };
+}
+
+exports.handler = async (event) => {
+  const qs = event.queryStringParameters || {};
+  const action = qs.action;
+  try {
+    let result;
+    if (action === 'fixtures') result = await handleFixtures(qs);
+    else if (action === 'trends') result = await handleTrends(qs);
+    else if (action === 'insight') result = await handleInsight(event.body);
+    else return { statusCode: 400, body: JSON.stringify({ error: 'Ação desconhecida. Use ?action=fixtures, trends ou insight.' }) };
+
+    return { statusCode: 200, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result) };
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    const status = /RATE_LIMIT/.test(msg) ? 429 : /não encontrado|Envie/.test(msg) ? 400 : 500;
+    return { statusCode: status, body: JSON.stringify({ error: msg }) };
+  }
+};
